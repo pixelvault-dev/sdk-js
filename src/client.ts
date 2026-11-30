@@ -425,10 +425,18 @@ class ImagesResource {
     return res.data.metadata ?? null;
   }
 
-  async delete(id: string, opts: { signal?: AbortSignal } = {}): Promise<void> {
+  /**
+   * Delete an image. A keyless upload (`anon_` id) has no account: pass the
+   * `delete_token` from its upload response as `deleteToken`; it is sent
+   * instead of the API key, so no key is needed.
+   */
+  async delete(id: string, opts: { deleteToken?: string; signal?: AbortSignal } = {}): Promise<void> {
     await request(this.cfg, {
       method: "DELETE",
       path: `/v1/images/${encodeURIComponent(id)}`,
+      ...(opts.deleteToken
+        ? { noAuth: true, headers: { Authorization: `Bearer ${opts.deleteToken}` } }
+        : {}),
       signal: opts.signal,
     });
   }

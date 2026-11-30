@@ -20,7 +20,7 @@ export interface RequestOptions {
   body?: BodyInit;
   headers?: Record<string, string>;
   responseType?: "json" | "arrayBuffer";
-  /** Skip the Authorization header (register, device login). */
+  /** Skip the configured API key (register, device login, keyless delete with its own `headers.Authorization`). */
   noAuth?: boolean;
   /** Per-call abort signal. */
   signal?: AbortSignal;
