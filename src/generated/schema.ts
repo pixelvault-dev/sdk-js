@@ -95,7 +95,7 @@ export interface paths {
          *
          *     Send `multipart/form-data` with a `file`, or, with an API key, `application/json` with `{ "url": "https://…" }` to import from an https URL: the file is fetched server-side (https only, public hosts, up to 3 redirects, 10-second timeout) and stored. Maximum file size: 5 MB on Free and keyless, 10 MB on Starter, 15 MB on Pro.
          *
-         *     **Keyless quickstart:** this endpoint works without an API key. Keyless uploads are temporary (`temporary: true`, `expires_in` of 30 days, plus a top-level `hint`), are limited to 20 per hour per IP, and ignore `metadata`, `describe`, `dedupe` and `Idempotency-Key`. For a managed image without that fixed expiration, re-upload with an `Authorization: Bearer` key and use the new URL; the anonymous URL still expires, and free-plan retention applies to the new upload.
+         *     **Keyless quickstart:** this endpoint works without an API key. Keyless uploads are temporary (`temporary: true`, `expires_in` of 30 days, plus a top-level `hint`), are limited to 20 per hour per IP, and ignore `metadata`, `describe`, `dedupe` and `Idempotency-Key`. Each one also returns a one-time `delete_token`: keep it, and send it as `Authorization: Bearer pv_del_…` to `delete_image` to remove the upload before it expires. For a managed image without that fixed expiration, re-upload with an `Authorization: Bearer` key and use the new URL; the anonymous URL still expires, and free-plan retention applies to the new upload.
          *
          *     **Publishable keys** (`pv_pub_`) may upload files only (no URL import, no private uploads) from a browser whose `Origin` exactly matches one of the key's allowed origins.
          *
@@ -185,6 +185,8 @@ export interface paths {
         /**
          * Delete image
          * @description Permanently delete an image or PDF: the stored file and its record are removed, its storage is freed, and its URLs (signed ones included) stop working. Emits the `media.deleted` webhook.
+         *
+         *     **Keyless uploads** (`anon_` ids) have no account: delete one with the `delete_token` from its upload response as `Authorization: Bearer pv_del_…` instead of an API key. Its URL stops serving within about a minute. Keyless uploads made before delete tokens existed have none and expire 30 days after upload.
          */
         delete: operations["delete_image"];
         options?: never;
@@ -775,11 +777,15 @@ export interface paths {
         };
         /**
          * List collections
-         * @description List the project's collections, newest first, optionally filtered by exact `type` and/or `name` (the CI run id, generation id, and so on). Collections are created by `batch_upload`; filter media by collection with `collection_id` on `list_images`, `list_videos` and `list_audio`.
+         * @description List the project's collections, newest first, optionally filtered by exact `type` and/or `name` (the CI run id, generation id, and so on). Collections are created by `create_collection` or `batch_upload`; filter media by collection with `collection_id` on `list_images`, `list_videos` and `list_audio`.
          */
         get: operations["list_collections"];
         put?: never;
-        post?: never;
+        /**
+         * Create or reuse a collection
+         * @description Creates a collection, or returns the existing one with the same `type` and `name` (the name is the idempotency key, such as a CI run id), so re-running a job reuses it. Upload videos and audio into it with `collection_id` (`X-PixelVault-Collection-Id` on direct uploads); images can also use `batch_upload`, which upserts the same way. A member's visibility must match the collection's. `expires_in` sets when the collection itself expires: members keep their own expiry, so give each upload the same TTL, and the collection is removed once its members are gone. Reusing a collection overwrites its `visibility`, `metadata` and `expires_in`.
+         */
+        post: operations["create_collection"];
         delete?: never;
         options?: never;
         head?: never;
@@ -929,19 +935,51 @@ export interface paths {
          *
          *     PixelVault inspects the bytes: MP3 must contain MPEG Layer III, WAV must be PCM integer or IEEE float, M4A must contain AAC, and OGG must contain Opus or Vorbis. Renaming a file or changing its MIME type does not bypass validation. The response includes canonical MIME type, size, container, codec, duration, sample rate and channels.
          *
-         *     **Limit:** originals have one global maximum of **25,000,000 bytes**. It is not a plan allowance or capacity reservation: audio uses the existing upload-count, storage, bandwidth, private-asset (100 on Free) and retention rules.
+         *     **Limit:** originals are limited per plan, like MP4 video: **25 MB on Free, 100 MB on Starter, 250 MB on Pro** (decimal MB). Over the limit the 413 `file_too_large` body carries `max_bytes`. Audio also uses the existing upload-count, storage, bandwidth, private-asset (100 on Free) and retention rules.
          *
-         *     **Direct upload:** send the bytes with `Content-Type: audio/mpeg|audio/wav|audio/mp4|audio/ogg`, `Content-Length`, and optional `X-PixelVault-*` headers for filename, visibility, signed-URL lifetime, deletion TTL, folder, collection and metadata.
+         *     **Direct upload:** send the bytes with `Content-Type: audio/mpeg|audio/wav|audio/mp4|audio/ogg`, `Content-Length`, and optional `X-PixelVault-*` headers for filename, visibility, signed-URL lifetime, deletion TTL, folder, collection, metadata and transcription. A direct request body is limited to 100 MB; import larger files by URL.
          *
-         *     **Import by URL:** send `application/json` with an https `url` and the equivalent JSON fields. The SSRF-safe importer requires a valid remote `Content-Length`, identifies the format from the filename extension or `Content-Type`, streams and validates the bytes (5-minute timeout), and enforces the same maximum.
+         *     **Import by URL:** send `application/json` with an https `url` and the equivalent JSON fields. The SSRF-safe importer requires a valid remote `Content-Length`, identifies the format from the filename extension or `Content-Type`, streams and validates the bytes (5-minute timeout), and enforces the plan's limit.
          *
-         *     **Retry safety:** `Idempotency-Key` is scoped to the project and the audio endpoint for 24 hours. An exact retry returns the committed asset (200, `replayed: true`); conflicting source, bytes, visibility, TTL, folder, collection or metadata return 422 `idempotency_key_reuse`; a retry while the first request is still running returns 409 `idempotency_in_progress`. Direct uploads with a key must also send `X-PixelVault-Content-SHA256`. This is request idempotency, not cross-owner or cross-visibility content deduplication.
+         *     **Transcribe in the same call:** add `X-PixelVault-Transcribe: true` (direct upload) or `"transcribe": true` (URL import, and `import_media`). The response's `enrichment` is then `pending` with a `job_id`, exactly as `enrich_audio` would return it; poll `get_audio` or subscribe to the `audio.enrichment.completed` webhook for the text, WebVTT and timestamped JSON transcript URLs. The same limits apply (up to 10 minutes and 25 MB, the plan's monthly media-enrichment minutes). When the job can't start, the audio is still stored and `enrichment` is `failed` with the reason (for example `enrichment_duration_too_long` or `enrichment_limit_reached`); fix it and call `enrich_audio`.
+         *
+         *     **Retry safety:** `Idempotency-Key` is scoped to the project and the audio endpoint for 24 hours. An exact retry returns the committed asset (200, `replayed: true`); conflicting source, bytes, visibility, TTL, folder, collection, metadata or transcription choice return 422 `idempotency_key_reuse`; a retry while the first request is still running returns 409 `idempotency_in_progress`. Direct uploads with a key must also send `X-PixelVault-Content-SHA256`. This is request idempotency, not cross-owner or cross-visibility content deduplication.
          *
          *     **Lifecycle:** signed-link expiry (`sign_expires_in`) never deletes the asset. Deletion TTL (`expires_in`) fails an active transcription, returns its reserved allowance, and removes the original plus every transcript artifact; the hourly sweep can lag by about two hours.
          *
-         *     Transcribe with `enrich_audio`. Intentionally unsupported: audio editing, transcoding or conversion, HLS/DASH, streaming manifests, storyboards, summaries, show notes, chapters and promotional copy. The free [Audio to URL tool](https://pixelvault.dev/tools/audio-to-url/) hosts public originals up to 25,000,000 bytes for 24 hours without an account (see `playground_audio_upload`).
+         *     Transcribe an existing asset with `enrich_audio`. Intentionally unsupported: audio editing, transcoding or conversion, HLS/DASH, streaming manifests, storyboards, summaries, show notes, chapters and promotional copy. The free [Audio to URL tool](https://pixelvault.dev/tools/audio-to-url/) hosts public originals up to 25,000,000 bytes for 24 hours without an account (see `playground_audio_upload`).
          */
         post: operations["upload_audio"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/media": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Save media from a URL or base64, any type
+         * @description Save an image, PDF, MP4 video or audio file as a permanent asset without choosing the endpoint first. Send a public https `url` (for example a Replicate, fal, OpenAI or Runway result link that will expire) or inline `data` (base64 or a `data:` URL, up to 10 MB decoded, for providers that return bytes, such as Gemini or ElevenLabs).
+         *
+         *     PixelVault identifies the file from its first bytes, not from the URL or `Content-Type` (provider CDNs often send `application/octet-stream`), then stores it exactly as `upload_image`, `upload_video` or `upload_audio` would: the same validation, plan limits, quotas, posters, webhooks and `Idempotency-Key` replays. The response is that endpoint's object, so check `kind` (`image`, `document`, `video` or `audio`). URL imports record the host they came from as `source_host`.
+         *
+         *     A URL is requested twice: a short probe that reads the first 4 KB, then the import. Act within the link's lifetime; Replicate deletes outputs after an hour.
+         *
+         *     **Auth:** a secret API key. Images and PDFs follow the unverified-account allowance of `upload_image` (5 files); video and audio need a verified email.
+         *
+         *     **Supported:** JPEG, PNG, GIF, WebP, AVIF, SVG, PDF, MP4 (QuickTime files that declare MP4 compatibility count), MP3, WAV, M4A and OGG. MOV and WebM are converted to MP4 on ingest (up to 60 seconds and 100 MB, using the monthly video-optimization allowance; see `upload_video`); a GIF stays an image here (send it to `upload_video` to get an MP4). HEIC, FLAC, AAC and AVI return 415 with `detected_format` and a hint about what to convert to.
+         *
+         *     Options apply only to the types they belong to: `describe` and `dedupe` to images, `social_ready` and `normalize` to video, `collection_id` to video and audio.
+         */
+        post: operations["import_media"];
         delete?: never;
         options?: never;
         head?: never;
@@ -990,11 +1028,11 @@ export interface paths {
         put?: never;
         /**
          * Generate transcript artifacts for an audio asset
-         * @description Start or resume speech-to-text for an owned audio asset. Returns the asset with a stable `aen_` job id immediately: 202 while queued or processing, 200 when complete. Poll `get_audio` until `enrichment.status` is `complete` or `failed`; a completed job exposes plain-text, timed WebVTT and timestamped JSON segment URLs.
+         * @description Start or resume speech-to-text for an owned audio asset. Returns the asset with a stable `aen_` job id immediately: 202 while queued or processing, 200 when complete. Poll `get_audio` until `enrichment.status` is `complete` or `failed`; a completed job exposes plain-text, timed WebVTT and timestamped JSON segment URLs, plus show notes (`notes_url`, Markdown with a title, summary, key points and YouTube-ready chapter lines) and `chapters_url` when the recording has at least 3 topics. The notes are best effort and generated in the transcript's language; when they can't be made the transcript is still complete.
          *
          *     Repeating the call while pending, processing or complete returns the same attempt without duplicate work; calling it after a failure starts a new attempt with a new `job_id`. A local polling timeout never cancels the server job. Emits `audio.enrichment.completed` or `audio.enrichment.failed`.
          *
-         *     Sources are limited to 25,000,000 bytes and 1 second to 10 minutes. Audio and video jobs share the monthly media-enrichment allowance (2 minutes Free, 30 Starter, 120 Pro), reported by `get_usage` under the backward-compatible name `video_enrichment`; the remaining allowance must cover the whole source duration. Transcript files use ordinary storage and bandwidth quota and stay private for private audio (expiry-matched signed URLs). Audio enrichment does not create storyboards, summaries, show notes, chapters or promotional copy.
+         *     Sources are limited to 25,000,000 bytes and 1 second to 10 minutes. Audio and video jobs share the monthly media-enrichment allowance (2 minutes Free, 30 Starter, 120 Pro), reported by `get_usage` under the backward-compatible name `video_enrichment`; the remaining allowance must cover the whole source duration. Show notes cost nothing extra. Transcript files use ordinary storage and bandwidth quota and stay private for private audio (expiry-matched signed URLs). Audio enrichment does not create storyboards or promotional copy.
          */
         post: operations["enrich_audio"];
         delete?: never;
@@ -1037,8 +1075,8 @@ export interface paths {
         get: operations["list_videos"];
         put?: never;
         /**
-         * Upload or import an original MP4
-         * @description Upload original MP4 bytes, or import an https URL, and get a seekable CDN URL plus a generated 640×360 JPEG poster when frame extraction succeeds. PixelVault stores the bytes as provided and reads bounded container metadata for duration, dimensions, codecs and fast-start layout. Requires a secret API key or dashboard session and a verified email.
+         * Upload or import a video (MP4, or MOV/WebM/GIF converted to MP4)
+         * @description Upload original MP4 bytes, or import an https URL, and get a seekable CDN URL plus a generated 640×360 JPEG poster when frame extraction succeeds. PixelVault stores MP4 bytes as provided and reads bounded container metadata for duration, dimensions, codecs and fast-start layout. MOV, WebM and GIF uploads are converted to MP4 first (see **Normalize on ingest**). Requires a secret API key or dashboard session and a verified email.
          *
          *     Plan limits:
          *
@@ -1048,13 +1086,20 @@ export interface paths {
          *
          *     Videos, posters, optimized copies, transcripts and storyboard sheets consume the same storage, upload-count and bandwidth quotas as images. The CDN supports `HEAD` and single `Range: bytes=…` requests for seeking.
          *
-         *     **Direct upload:** send `Content-Type: video/mp4`, `Content-Length` and optional `X-PixelVault-*` headers. Direct uploads stop at 100 MB; use `create_video_upload` for larger files.
+         *     **Direct upload:** send `Content-Type: video/mp4` (or `video/quicktime`, `video/webm`, `image/gif`), `Content-Length` and optional `X-PixelVault-*` headers. Direct uploads stop at 100 MB; use `create_video_upload` for larger files.
          *
-         *     **Import by URL:** send `application/json` with an https `url`. The remote server must return `Content-Length`; PixelVault streams the response directly to storage (5-minute timeout), checks the size and MP4 signature, and allows the full plan limit without multipart.
+         *     **Import by URL:** send `application/json` with an https `url`. The remote server must return `Content-Length`; PixelVault streams the response directly to storage (5-minute timeout), checks the size and container signature, and allows the full plan limit without multipart.
+         *
+         *     **Normalize on ingest:** so that the URL plays everywhere (H.264/AAC MP4 with the index first):
+         *
+         *     - MOV, WebM and GIF uploads are always converted to MP4 at up to 1920 px, keeping orientation. Conversion handles clips up to 60 seconds and 100 MB and spends the monthly video-optimization allowance (Free 2 minutes, Starter 30, Pro 120; only the output seconds are kept). Longer or larger files fail with `conversion_duration_too_long` / `conversion_source_too_large` and nothing is stored: convert them first (the browser converters at https://pixelvault.dev/tools/ have no limit). The stored filename ends in `.mp4`.
+         *     - MP4s are stored as uploaded unless you send `X-PixelVault-Normalize: true` (or `normalize` for URL imports). Then an H.264/AAC MP4 whose index is at the end is rewritten losslessly to start playing at once (any length, free); other codecs (HEVC, VP9, Opus…) are converted when the clip is at most 60 seconds and 100 MB; otherwise the MP4 is kept as uploaded and `normalization.reason` says why.
+         *
+         *     The response's `normalization` says what happened; a converted upload is already social-ready, so `social_ready` is not needed with it.
          *
          *     **Social-ready:** `X-PixelVault-Social-Ready: true` (or `social_ready` for URL imports) enqueues a separate H.264/AAC fast-start copy in the same request; the original is never changed. The response returns immediately: poll `get_video` while `social_optimization.status` is `pending` or `processing`. If the job cannot start (for example the monthly allowance is used), the upload still succeeds and `social_optimization` reports `failed` with the reason. `social_compatible` is true when the file uses H.264 video, AAC or no audio, has readable dimensions and duration, and places its `moov` atom before media data; other valid MP4s still upload unchanged and `compatibility_warnings` explains what to fix. CLI: `pixelvault upload launch-demo.mp4 --social` waits and prints the post-ready URL.
          *
-         *     **Retry-safe uploads:** `Idempotency-Key` (up to 255 non-space printable ASCII characters) is scoped to the project and retained for 24 hours. An exact retry returns the committed asset (200, `replayed: true`) without storing or billing another copy; conflicting URL, bytes, visibility, TTL, metadata, folder or collection inputs return 422 `idempotency_key_reuse`; a retry while the first request is still running returns 409 `idempotency_in_progress`. A direct upload with a key must also send `X-PixelVault-Content-SHA256`, verified while streaming; URL imports fingerprint the source URL and storage settings before fetching. This is request idempotency, not content deduplication: different keys create distinct assets, and content is never deduplicated across owners or privacy boundaries.
+         *     **Retry-safe uploads:** `Idempotency-Key` (up to 255 non-space printable ASCII characters) is scoped to the project and retained for 24 hours. An exact retry returns the committed asset (200, `replayed: true`) without storing or billing another copy; conflicting URL, bytes, visibility, TTL, metadata, folder, collection or `normalize` inputs return 422 `idempotency_key_reuse`; a retry while the first request is still running returns 409 `idempotency_in_progress`. A direct upload with a key must also send `X-PixelVault-Content-SHA256`, verified while streaming; URL imports fingerprint the source URL and storage settings before fetching. This is request idempotency, not content deduplication: different keys create distinct assets, and content is never deduplicated across owners or privacy boundaries.
          *
          *     **Lifecycle and organization:** `expires_in` (60–2,592,000 seconds) deletes the original, poster, optimized copy, transcripts and storyboards; active optimization or enrichment jobs are failed and their reserved quota returned. The hourly sweep can lag by about two hours. `sign_expires_in` only expires bearer URLs and never deletes bytes. Set `folder`, an existing same-visibility `collection_id` and custom `metadata` at upload, replace them with `update_video`, and filter with `list_videos`. Private videos (free plan: 100 private assets) return signed video and poster URLs.
          *
@@ -1131,7 +1176,7 @@ export interface paths {
         put?: never;
         /**
          * Generate a transcript and storyboard
-         * @description Generate plain-text, timed WebVTT and timestamped JSON transcripts plus a storyboard index and bounded JPEG sheets for an owned video. Idempotent: returns 202 while queued or processing and 200 when complete; `enrichment.job_id` identifies the stable attempt, and retrying a failed job creates a new job id. Poll `get_video` until `enrichment.status` is `complete` or `failed`. Videos without audio skip only the transcript. Private videos get expiry-matched signed URLs for every artifact. Emits `video.enrichment.completed` or `video.enrichment.failed`.
+         * @description Generate plain-text, timed WebVTT and timestamped JSON transcripts, show notes (Markdown: title, summary, key points, YouTube-ready chapter lines) and chapters JSON, plus a storyboard index and bounded JPEG sheets for an owned video. The notes are best effort: `notes_url` is absent when there was too little speech or generation failed, and `chapters_url` only appears with at least 3 topics. Idempotent: returns 202 while queued or processing and 200 when complete; `enrichment.job_id` identifies the stable attempt, and retrying a failed job creates a new job id. Poll `get_video` until `enrichment.status` is `complete` or `failed`. Videos without audio skip only the transcript (and its notes). Private videos get expiry-matched signed URLs for every artifact. Emits `video.enrichment.completed` or `video.enrichment.failed`.
          *
          *     Sources must be 1 second through 10 minutes and at most 100 MB. Monthly source-minute allowance, shared with audio transcription: 2 Free, 30 Starter, 120 Pro (`get_usage` → `video_enrichment`); the remaining allowance must cover the full source duration. Generated artifact bytes use storage quota.
          *
@@ -1831,7 +1876,7 @@ export interface components {
         /** @description A hosted image or PDF document. Upload responses (`upload_image`, `generate_image`, `edit_image`) and `update_image_metadata` also carry `visibility` and, for private images, `signed_expires` (Unix seconds when the signed `url` stops working). */
         Image: {
             /**
-             * @description Image id (`img_` prefix). Keyless uploads return a temporary `anon_` id that cannot be listed, read or deleted.
+             * @description Image id (`img_` prefix). Keyless uploads return a temporary `anon_` id that cannot be listed or read; delete it early with its `delete_token`.
              * @example img_abc123
              */
             id?: string;
@@ -1901,6 +1946,11 @@ export interface components {
             metadata?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * @description Present only on URL imports: the host the file was fetched from (`import_media`, `upload_image` or `batch_upload` with a URL). The host only, never the full URL, because provider links carry credentials.
+             * @example replicate.delivery
+             */
+            source_host?: string;
             /**
              * @description AI description from `describe=true` or `describe_image`; null when the image was never described. `status` is `pending`, `done` (with `alt`, `caption`, `ocr_text`, `tags`, `model`, `described_at`) or `failed` (with `error`). Server-generated: it cannot be set by clients.
              *
@@ -1978,6 +2028,11 @@ export interface components {
              * @example true
              */
             temporary?: boolean;
+            /**
+             * @description Present only on keyless uploads, and only in the upload response: the token that authorizes `delete_image` for this `anon_` id (`Authorization: Bearer pv_del_…`). It is not stored in readable form and cannot be shown again.
+             * @example pv_del_3xQm9TzR1aB7cD2eF4gH6jK8lN0pS5uV
+             */
+            delete_token?: string;
             /**
              * @description Present (true) when `dedupe=true` matched an existing image with identical bytes and nothing new was stored or billed.
              * @example true
@@ -2109,6 +2164,23 @@ export interface components {
                 /** @example 18 */
                 segment_count?: number;
                 /**
+                 * Format: uri
+                 * @description Show notes in Markdown, written in the transcript's language: a title, a 2-4 sentence summary, key points and, when there are chapters, YouTube-ready chapter lines (`0:00 Intro`). Best effort: absent when there was too little speech (about 60 words) or generation failed; the transcript is unaffected.
+                 * @example https://img.pixelvault.dev/proj_xyz789/vid_abc123.notes.md
+                 */
+                notes_url?: string;
+                /**
+                 * Format: uri
+                 * @description Chapters JSON (`{version, model, duration_seconds, chapters: [{start_seconds, end_seconds, title}]}`). Present only when the recording has at least 3 topics; chapters follow YouTube's rules (first at 0, each at least 10 seconds).
+                 * @example https://img.pixelvault.dev/proj_xyz789/vid_abc123.chapters.json
+                 */
+                chapters_url?: string;
+                /**
+                 * @description 0 when there are no chapters.
+                 * @example 4
+                 */
+                chapter_count?: number;
+                /**
                  * @description Why the transcript was skipped.
                  * @enum {string}
                  */
@@ -2210,6 +2282,23 @@ export interface components {
                 model?: string | null;
                 /** @example 12 */
                 segment_count?: number;
+                /**
+                 * Format: uri
+                 * @description Show notes in Markdown, written in the transcript's language: a title, a 2-4 sentence summary, key points and, when there are chapters, YouTube-ready chapter lines (`0:00 Intro`). Best effort: absent when there was too little speech (about 60 words) or generation failed; the transcript is unaffected.
+                 * @example https://img.pixelvault.dev/proj_xyz789/aud_abc123.notes.md
+                 */
+                notes_url?: string;
+                /**
+                 * Format: uri
+                 * @description Chapters JSON (`{version, model, duration_seconds, chapters: [{start_seconds, end_seconds, title}]}`). Present only when the recording has at least 3 topics; chapters follow YouTube's rules (first at 0, each at least 10 seconds).
+                 * @example https://img.pixelvault.dev/proj_xyz789/aud_abc123.chapters.json
+                 */
+                chapters_url?: string;
+                /**
+                 * @description 0 when there are no chapters.
+                 * @example 3
+                 */
+                chapter_count?: number;
             } | null;
             /** @description Present when status is `failed`. Call `enrich_audio` again to retry with a new `job_id`. */
             error?: {
@@ -2312,6 +2401,31 @@ export interface components {
                 /** @example Use H.264 video for broad social compatibility; detected hevc. */
                 message: string;
             }[];
+            /** @description What normalize-on-ingest did. `converted`: a MOV, WebM or GIF upload (or an MP4 sent with `normalize`) was re-encoded to an H.264/AAC fast-start MP4, charging `seconds` of the monthly video-optimization allowance. `remuxed`: an H.264/AAC MP4 sent with `normalize` had its index moved to the front, losslessly and free. `unchanged`: it already played everywhere. `skipped`: an MP4 sent with `normalize` was kept as uploaded (`reason`). Null for MP4s uploaded without `normalize`. */
+            normalization?: {
+                /**
+                 * @example converted
+                 * @enum {string}
+                 */
+                status: "converted" | "remuxed" | "unchanged" | "skipped";
+                /**
+                 * @description The uploaded container.
+                 * @example mov
+                 * @enum {string}
+                 */
+                from: "mp4" | "mov" | "webm" | "gif";
+                /**
+                 * @description `converted` only: output seconds charged.
+                 * @example 12
+                 */
+                seconds?: number;
+                /**
+                 * @description `skipped` only. `too_long`/`too_large`: conversion is limited to 60 seconds and 100 MB (fast-start fixes have no limit).
+                 * @example too_long
+                 * @enum {string}
+                 */
+                reason?: "too_long" | "too_large" | "limit_reached" | "unavailable" | "failed";
+            } | null;
             social_optimization: components["schemas"]["VideoSocialOptimization"];
             enrichment: components["schemas"]["VideoEnrichment"];
             /** @example launch-demo.mp4 */
@@ -2335,6 +2449,11 @@ export interface components {
             metadata: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * @description Present only on URL imports: the host the video was fetched from (`import_media` or `upload_video` with a URL). The host only, never the full URL.
+             * @example fal.media
+             */
+            source_host?: string;
             /**
              * Format: date-time
              * @example 2026-11-16T12:00:00.000Z
@@ -2479,6 +2598,11 @@ export interface components {
             metadata: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * @description Present only on URL imports: the host the audio was fetched from (`import_media` or `upload_audio` with a URL). The host only, never the full URL.
+             * @example replicate.delivery
+             */
+            source_host?: string;
             enrichment: components["schemas"]["AudioEnrichment"];
             /**
              * Format: date-time
@@ -2542,7 +2666,7 @@ export interface components {
         };
         VideoEnrichmentWebhookArtifact: {
             /** @enum {string} */
-            type: "transcript_text" | "transcript_vtt" | "transcript_segments" | "storyboard_index" | "storyboard_sheet";
+            type: "transcript_text" | "transcript_vtt" | "transcript_segments" | "show_notes" | "chapters" | "storyboard_index" | "storyboard_sheet";
             /** Format: uri */
             url: string;
             content_type: string;
@@ -2666,7 +2790,7 @@ export interface components {
                     transcript?: {
                         [key: string]: unknown;
                     };
-                    /** @description Completed transcript_text, transcript_vtt, and transcript_segments artifacts only. */
+                    /** @description Completed transcript_text, transcript_vtt, and transcript_segments artifacts, plus show_notes (Markdown) and chapters (JSON) when they were generated. */
                     artifacts?: components["schemas"]["VideoEnrichmentWebhookArtifact"][];
                     /** @description Safe code and message. Present only for failed transcription. */
                     error?: {
@@ -3065,7 +3189,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `rate_limit_exceeded`: more than 5 `/v1/auth/*` requests per minute from this IP. Honour `Retry-After`. */
+            /** @description `rate_limit_exceeded`: more than 5 `/v1/auth/*` requests per minute from this IP. Honour `Retry-After`. `agent_signup_limit`: a passwordless account was already created from this IP in the current hour; if the person already has an account, sign in with `device_login_start` instead of registering again. */
             429: {
                 headers: {
                     "Retry-After": components["headers"]["Retry-After"];
@@ -3419,6 +3543,11 @@ export interface operations {
                      * @example https://example.com/photos/harbour.jpg
                      */
                     url: string;
+                    /**
+                     * @description Original filename, 1-255 UTF-8 bytes. Defaults to the URL's last path segment.
+                     * @example harbour.jpg
+                     */
+                    filename?: string;
                     /**
                      * @description Optional folder (letters, numbers, hyphens, underscores; max 64). Ignored for private images.
                      * @example blog
@@ -3777,7 +3906,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description `missing_api_key`: no `Authorization` header. `invalid_api_key`: the header is not `Bearer pv_live_…`/`pv_test_…`/`pv_pub_…`, or the key is unknown or revoked. */
+            /** @description `missing_api_key`: no `Authorization` header. `invalid_api_key`: the header is not `Bearer pv_live_…`/`pv_test_…`/`pv_pub_…`, or the key is unknown or revoked. `invalid_delete_token`: an `anon_` id without the delete token issued for that upload. */
             401: {
                 headers: {
                     [name: string]: unknown;
@@ -4527,7 +4656,7 @@ export interface operations {
                                  */
                                 uploads?: number;
                             };
-                            /** @description Plan limits: Free 200 MB storage, 500 uploads and 1 GB bandwidth a month; Starter 5 GB, 25,000 and 25 GB; Pro 25 GB, 50,000 and 50 GB. */
+                            /** @description Plan limits: Free 200 MB storage, 500 uploads and 1 GB bandwidth a month; Starter 25 GB, 25,000 and 100 GB; Pro 100 GB, 50,000 and 300 GB. */
                             limits?: {
                                 /**
                                  * @description Storage cap.
@@ -6866,11 +6995,18 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description Plan to subscribe to.
+                     * @description Plan to subscribe to or buy a prepaid pass for.
                      * @example starter
                      * @enum {string}
                      */
                     plan: "starter" | "pro";
+                    /**
+                     * @description Billing mode: monthly subscription (default) or a one-time non-renewing pass (`pass_month` = 30 days, `pass_year` = 365 days).
+                     * @default monthly
+                     * @example monthly
+                     * @enum {string}
+                     */
+                    billing?: "monthly" | "pass_month" | "pass_year";
                     /**
                      * @description Optional Stripe promotion code to pre-apply. Unknown or malformed codes are ignored and the checkout page accepts a code instead.
                      * @example LAUNCH20
@@ -7089,6 +7225,111 @@ export interface operations {
                         data?: components["schemas"]["Collection"][];
                         meta?: components["schemas"]["PageMeta"];
                     };
+                };
+            };
+            /** @description `missing_api_key`: no `Authorization` header. `invalid_api_key`: the header is not `Bearer pv_live_…`/`pv_test_…`/`pv_pub_…`, or the key is unknown or revoked. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `publishable_key_forbidden`: publishable keys (`pv_pub_`) can only upload images; use a secret key. `account_suspended`: the account is suspended. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `rate_limit_exceeded`: more than 60 requests per minute for this key (or dashboard session) or 300 per minute for the project. Honour `Retry-After`. */
+            429: {
+                headers: {
+                    "Retry-After": components["headers"]["Retry-After"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    create_collection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description Collection type, the discriminator: `ci_build` for CI runs.
+                     * @example ci_build
+                     */
+                    type: string;
+                    /**
+                     * @description Idempotency key within the type. Omit it to create a new collection every time.
+                     * @example gh-run-1234567890
+                     */
+                    name?: string;
+                    /**
+                     * @description Members must use the same visibility.
+                     * @default public
+                     * @enum {string}
+                     */
+                    visibility?: "public" | "private";
+                    /** @description Seconds until the collection expires (up to 30 days). Omit for no expiry. */
+                    expires_in?: number;
+                    /**
+                     * @description Up to 50 top-level keys, 4 KB serialized.
+                     * @example {
+                     *       "repo": "acme/web",
+                     *       "pr_number": 42
+                     *     }
+                     */
+                    metadata?: {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description An existing collection with this type and name, reused */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data?: components["schemas"]["Collection"];
+                    };
+                };
+            };
+            /** @description A new collection */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data?: components["schemas"]["Collection"];
+                    };
+                };
+            };
+            /** @description `invalid_json`, `invalid_collection` (bad `type`, `name` or `visibility`) or `validation_error` (bad `expires_in` or `metadata`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             /** @description `missing_api_key`: no `Authorization` header. `invalid_api_key`: the header is not `Bearer pv_live_…`/`pv_test_…`/`pv_pub_…`, or the key is unknown or revoked. */
@@ -7773,7 +8014,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `file_too_large`: the video exceeds the plan's video limit (25 MB Free, 100 MB Starter, 250 MB Pro) or the audio exceeds 25,000,000 bytes. */
+            /** @description `file_too_large`: the file exceeds the plan's video or audio limit (25 MB Free, 100 MB Starter, 250 MB Pro). */
             413: {
                 headers: {
                     [name: string]: unknown;
@@ -7794,7 +8035,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `audio_policy_pending`: audio hosting is not configured on this deployment. `temporarily_unavailable`: storage did not accept the file after several retries; nothing was saved. Safe to retry after `Retry-After` (10 seconds). */
+            /** @description `temporarily_unavailable`: storage did not accept the file after several retries; nothing was saved. Safe to retry after `Retry-After` (10 seconds). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -7922,6 +8163,8 @@ export interface operations {
                 "X-PixelVault-Collection-Id"?: string;
                 /** @description Direct uploads: custom metadata as a JSON object string (max 50 keys, 4 KB). */
                 "X-PixelVault-Metadata"?: string;
+                /** @description Direct uploads: `true` starts transcription as soon as the audio is stored (`enrich_audio` in the same call). The response's `enrichment` carries the job. */
+                "X-PixelVault-Transcribe"?: boolean;
                 /** @description Up to 255 non-space printable ASCII characters; replays for 24 hours within this project. Conflicting inputs return 422 `idempotency_key_reuse`. */
                 "Idempotency-Key"?: string;
                 /** @description Hex SHA-256 of the bytes, verified while streaming. Required with `Idempotency-Key` for a direct upload. */
@@ -7976,6 +8219,11 @@ export interface operations {
                     metadata?: {
                         [key: string]: unknown;
                     } | null;
+                    /**
+                     * @description Start transcription as soon as the audio is stored (`enrich_audio` in the same call).
+                     * @default false
+                     */
+                    transcribe?: boolean;
                 };
             };
         };
@@ -8074,7 +8322,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `file_too_large`: larger than 25,000,000 bytes. `request_too_large`: a direct request over 100 MB. `url_too_large`: the remote file is too large. */
+            /** @description `file_too_large`: over the plan's audio limit (25 MB Free, 100 MB Starter, 250 MB Pro); the body carries `max_bytes`. `request_too_large`: a direct request over 100 MB; import larger files by URL. `url_too_large`: the remote file is too large. */
             413: {
                 headers: {
                     [name: string]: unknown;
@@ -8092,7 +8340,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `idempotency_key_reuse`: the `Idempotency-Key` was already used with a different source, bytes, visibility, TTL, folder, collection or metadata. `collection_visibility_mismatch`: the collection's visibility differs from the asset's. */
+            /** @description `idempotency_key_reuse`: the `Idempotency-Key` was already used with a different source, bytes, visibility, TTL, folder, collection, metadata or `transcribe` choice. `collection_visibility_mismatch`: the collection's visibility differs from the asset's. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -8113,7 +8361,224 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `audio_policy_pending`: audio hosting is disabled until its maximum file size is configured; nothing was stored. */
+        };
+    };
+    import_media: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description Retry safety, up to 255 non-space printable ASCII characters. A repeat returns the asset the first request stored (`replayed: true`) under the same rules as the endpoint for its type.
+                 * @example replicate-run-7f3a
+                 */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Format: uri
+                     * @description Public https URL of the file (up to 3 redirects). Video and audio sources must send `Content-Length`.
+                     * @example https://replicate.delivery/xezq/abc123/out-0.webp
+                     */
+                    url?: string;
+                    /**
+                     * @description The file as base64 or a base64 `data:` URL, up to 10 MB decoded. Use `url` for anything larger.
+                     * @example data:image/png;base64,iVBORw0KGgo...
+                     */
+                    data?: string;
+                    /**
+                     * @description Original filename. Defaults to the URL's last path segment, or `image.<ext>`, `video.mp4` or `audio.<ext>` for `data`.
+                     * @example hero.webp
+                     */
+                    filename?: string;
+                    /**
+                     * @description `private` serves the asset only through signed URLs.
+                     * @default public
+                     * @enum {string}
+                     */
+                    visibility?: "public" | "private";
+                    /**
+                     * @description Lifetime in seconds of the returned private URLs.
+                     * @default 3600
+                     */
+                    sign_expires_in?: number;
+                    /** @description Delete the asset after this many seconds. Omit to keep it permanently. */
+                    expires_in?: number;
+                    /**
+                     * @description Folder (part of the CDN path for public images).
+                     * @example generations
+                     */
+                    folder?: string;
+                    /** @description Video and audio: an existing collection with the same visibility. */
+                    collection_id?: string;
+                    /**
+                     * @description Custom metadata (max 50 top-level keys, 4 KB).
+                     * @example {
+                     *       "model": "flux-schnell",
+                     *       "prompt_id": "42"
+                     *     }
+                     */
+                    metadata?: {
+                        [key: string]: unknown;
+                    };
+                    /**
+                     * @description Images: generate an AI description in the background (see `upload_image`).
+                     * @default false
+                     */
+                    describe?: boolean;
+                    /**
+                     * @description Images: return an existing image with identical bytes instead of storing a copy. Cannot be combined with `Idempotency-Key`.
+                     * @default false
+                     */
+                    dedupe?: boolean;
+                    /**
+                     * @description Video: also create a social-ready H.264/AAC copy (see `upload_video`).
+                     * @default false
+                     */
+                    social_ready?: boolean;
+                    /**
+                     * @description Audio: start transcription as soon as it is stored (see `upload_audio`). Ignored for other types.
+                     * @default false
+                     */
+                    transcribe?: boolean;
+                    /**
+                     * @description MP4 video: make the stored file play everywhere (see `upload_video`). MOV and WebM are always converted. Ignored for other types.
+                     * @default false
+                     */
+                    normalize?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Nothing new was stored: an `Idempotency-Key` replay (`replayed: true`) or an image `dedupe` match (`deduplicated: true`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["Image"] | components["schemas"]["Video"] | components["schemas"]["Audio"];
+                    };
+                };
+            };
+            /** @description Stored. `data` is an Image (also for PDFs, `kind: "document"`), Video or Audio object. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["Image"] | components["schemas"]["Video"] | components["schemas"]["Audio"];
+                    };
+                };
+            };
+            /** @description `invalid_json`: the body is not a JSON object. `validation_error`: not exactly one of `url` and `data`, or a bad option. `invalid_data`: `data` is not base64. `invalid_url`, `unsupported_scheme` (not https), `blocked_host` (private or internal address), `url_fetch_failed` (network error, timeout, too many redirects or a non-2xx response, such as an expired link), `url_length_required` (a video or audio source sent no `Content-Length`): the URL could not be imported. `invalid_file`, `invalid_audio`, `unsupported_audio_codec`, `invalid_upload`: the bytes failed the type's validation. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `missing_api_key`: no `Authorization` header. `invalid_api_key`: the key is unknown or revoked. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `upload_limit_reached`, `storage_limit_reached`, `private_limit_reached`: a plan quota is full. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `publishable_key_forbidden`: use a secret key. `email_verification_required`: an unverified account has used its image allowance, or the file is video or audio. `account_suspended`: the account is suspended. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `collection_not_found`: no such collection in the project. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `idempotency_in_progress`: a video or audio import with this `Idempotency-Key` is still running. Retry later. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `idempotency_result_deleted`: the asset created with this `Idempotency-Key` was deleted; use a new key. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `file_too_large`: over the plan's limit for the type, or `data` over 10 MB. `url_too_large`: the remote file declares a size over the limit. `optimization_source_too_large`: `social_ready` with a video over 100 MB. `conversion_source_too_large`: a MOV or WebM over 100 MB. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `unsupported_media_type`: the bytes are not a supported format. `detected_format` names it when recognized (`heic`, `flac`, `aac`, `avi`, `3gp`), otherwise `unknown`. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `idempotency_key_reuse`: the `Idempotency-Key` was already used for a different file or options. `collection_visibility_mismatch`: the collection's visibility differs from the asset's. `conversion_duration_too_long` / `conversion_failed`: a MOV or WebM over 60 seconds, or one that could not be converted; nothing was stored. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `rate_limit_exceeded`: more than 60 requests per minute for this key (or dashboard session) or 300 per minute for the project. Honour `Retry-After`. */
+            429: {
+                headers: {
+                    "Retry-After": components["headers"]["Retry-After"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `temporarily_unavailable`: storage did not accept the file after several retries; nothing was saved. Safe to retry after `Retry-After` (10 seconds). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -8672,6 +9137,8 @@ export interface operations {
                 "X-PixelVault-Sign-Expires-In"?: number;
                 /** @description Direct uploads: `true` enqueues a separate H.264/AAC fast-start copy while preserving the original. */
                 "X-PixelVault-Social-Ready"?: boolean;
+                /** @description Direct uploads of an MP4: `true` makes it play everywhere (lossless fast-start fix for H.264/AAC, conversion of other codecs up to 60 s). MOV, WebM and GIF are always converted. */
+                "X-PixelVault-Normalize"?: boolean;
                 /** @description Up to 255 non-space printable ASCII characters; replays for 24 hours within this project. Conflicting inputs return 422 `idempotency_key_reuse`. */
                 "Idempotency-Key"?: string;
                 /** @description Hex SHA-256 of the MP4 bytes, verified while streaming. Required with `Idempotency-Key` for a direct upload. */
@@ -8691,6 +9158,9 @@ export interface operations {
         requestBody: {
             content: {
                 "video/mp4": string;
+                "video/quicktime": string;
+                "video/webm": string;
+                "image/gif": string;
                 "application/json": {
                     /**
                      * Format: uri
@@ -8719,6 +9189,12 @@ export interface operations {
                      * @example true
                      */
                     social_ready?: boolean;
+                    /**
+                     * @description MP4 sources: make the stored file play everywhere (see **Normalize on ingest**). MOV, WebM and GIF are always converted.
+                     * @default false
+                     * @example true
+                     */
+                    normalize?: boolean;
                     /**
                      * @description Logical folder.
                      * @example agents
@@ -8763,7 +9239,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description `invalid_file`: not an MP4 container, or under 16 bytes. `missing_file`: empty body. `checksum_mismatch`: the bytes do not match `X-PixelVault-Content-SHA256`. `idempotency_checksum_required`: a direct upload with `Idempotency-Key` needs the checksum header. `invalid_json` / `missing_url`: bad URL-import body. `url_length_required`: the remote server sent no valid `Content-Length`. `invalid_url`, `unsupported_scheme`, `blocked_host`, `url_fetch_failed`: the URL could not be imported. `invalid_upload`: the stored upload was incomplete. `invalid_folder`, `validation_error`: a bad header or field (filename, visibility, `sign_expires_in`, social-ready flag, metadata, `expires_in`, `collection_id` or `Idempotency-Key`). */
+            /** @description `invalid_file`: not an MP4, MOV, WebM or GIF, or under 16 bytes. `missing_file`: empty body. `checksum_mismatch`: the bytes do not match `X-PixelVault-Content-SHA256`. `idempotency_checksum_required`: a direct upload with `Idempotency-Key` needs the checksum header. `invalid_json` / `missing_url`: bad URL-import body. `url_length_required`: the remote server sent no valid `Content-Length`. `invalid_url`, `unsupported_scheme`, `blocked_host`, `url_fetch_failed`: the URL could not be imported. `invalid_upload`: the stored upload was incomplete. `invalid_folder`, `validation_error`: a bad header or field (filename, visibility, `sign_expires_in`, social-ready or normalize flag, metadata, `expires_in`, `collection_id` or `Idempotency-Key`). */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -8781,7 +9257,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `upload_limit_reached`, `storage_limit_reached`, `private_limit_reached`: a plan quota is full. */
+            /** @description `upload_limit_reached`, `storage_limit_reached`, `private_limit_reached`: a plan quota is full. `optimization_limit_reached`: converting this MOV, WebM or GIF needs more of the monthly video-optimization allowance than is left (the body adds `used_seconds` and `limit_seconds`); nothing was stored. */
             402: {
                 headers: {
                     [name: string]: unknown;
@@ -8835,7 +9311,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `multipart_required`: direct uploads over 100 MB must use `create_video_upload`. `file_too_large`: larger than the plan's video limit (25 MB Free, 100 MB Starter, 250 MB Pro). `url_too_large`: the remote file exceeds the plan limit. `optimization_source_too_large`: `social_ready` with a source over 100 MB. */
+            /** @description `multipart_required`: direct uploads over 100 MB must use `create_video_upload`. `file_too_large`: larger than the plan's video limit (25 MB Free, 100 MB Starter, 250 MB Pro). `url_too_large`: the remote file exceeds the plan limit. `optimization_source_too_large`: `social_ready` with a source over 100 MB. `conversion_source_too_large`: a MOV, WebM or GIF over 100 MB. */
             413: {
                 headers: {
                     [name: string]: unknown;
@@ -8844,7 +9320,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `unsupported_media_type`: `Content-Type` must be `video/mp4` or `application/json`. */
+            /** @description `unsupported_media_type`: `Content-Type` must be `video/mp4`, `video/quicktime`, `video/webm`, `image/gif` or `application/json`. */
             415: {
                 headers: {
                     [name: string]: unknown;
@@ -8853,7 +9329,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `idempotency_key_reuse`: the `Idempotency-Key` was already used with different URL, bytes, visibility, TTL, metadata, folder or collection inputs. `collection_visibility_mismatch`: the collection's visibility differs from the video's. */
+            /** @description `idempotency_key_reuse`: the `Idempotency-Key` was already used with different URL, bytes, visibility, TTL, metadata, folder, collection or `normalize` inputs. `collection_visibility_mismatch`: the collection's visibility differs from the video's. `conversion_duration_too_long`: a MOV, WebM or GIF over 60 seconds. `conversion_failed`: a MOV, WebM or GIF that could not be converted. Nothing is stored for the `conversion_*` errors. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -8868,6 +9344,15 @@ export interface operations {
                     "Retry-After": components["headers"]["Retry-After"];
                     RateLimit: components["headers"]["RateLimit"];
                     "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conversion_unavailable`: converting MOV, WebM or GIF is temporarily unavailable; retry later or upload an MP4. */
+            503: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -9868,6 +10353,8 @@ export interface operations {
                 "X-PixelVault-Sign-Expires-In"?: number;
                 /** @description `true` enqueues a social-ready copy after completion. Sources must be at most 100 MB and 60 seconds; otherwise the video still commits and `social_optimization` reports `failed`. */
                 "X-PixelVault-Social-Ready"?: boolean;
+                /** @description `true` makes an assembled MP4 play everywhere: a lossless fast-start fix for H.264/AAC at any size, or conversion of other codecs up to 60 s and 100 MB (see `upload_video`). Assembled MOV, WebM and GIF files are always converted, so they must be at most 100 MB. */
+                "X-PixelVault-Normalize"?: boolean;
             };
             path: {
                 /** @description `upload_id` from `create_video_upload`. */
@@ -9899,7 +10386,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description `invalid_upload`: parts are missing, out of order, do not add up to the declared size, or a non-final part differs from the others or is under 5 MiB. `invalid_file`: the assembled bytes are not an MP4. `validation_error`: bad `X-PixelVault-Sign-Expires-In` or `X-PixelVault-Social-Ready`. */
+            /** @description `invalid_upload`: parts are missing, out of order, do not add up to the declared size, or a non-final part differs from the others or is under 5 MiB. `invalid_file`: the assembled bytes are not an MP4, MOV, WebM or GIF. `validation_error`: bad `X-PixelVault-Sign-Expires-In`, `X-PixelVault-Social-Ready` or `X-PixelVault-Normalize`. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -11232,7 +11719,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Bandwidth limit exceeded on the free tier (a placeholder image is returned). */
+            /** @description The free plan's bandwidth ceiling was reached this month (3 GB; the allowance is 1 GB and serving continues past it until the ceiling). Images return an SVG placeholder; video, audio and documents return plain text. `Retry-After` is set; serving resumes at the monthly reset or on upgrade. */
             429: {
                 headers: {
                     "Retry-After": components["headers"]["Retry-After"];

@@ -68,12 +68,46 @@ describe("images.upload", () => {
     expect((init.headers as Record<string, string>)["Authorization"]).toBeUndefined();
   });
 
+  it("returns the one-time delete_token of an anonymous upload", async () => {
+    const anon = { id: "anon_abc123def456", temporary: true, expires_in: 2592000, delete_token: "pv_del_x" };
+    const f = vi.fn(async () => json({ data: anon }, 201));
+    const pv = new PixelVault({ fetch: f as unknown as typeof fetch, apiKey: "" });
+    const img = await pv.images.upload({ file: new Blob(["x"], { type: "image/png" }) });
+    expect(img.delete_token).toBe("pv_del_x");
+  });
+
   it("does not retry a 5xx on upload (no duplicate images)", async () => {
     const f = vi.fn(async () => json({ error: { code: "internal", message: "boom" } }, 500));
     await expect(
       client(f as unknown as typeof fetch).images.upload({ file: new Uint8Array([1]) })
     ).rejects.toMatchObject({ status: 500, code: "internal" });
     expect(f).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("images.delete", () => {
+  it("sends the API key by default", async () => {
+    const f = vi.fn(async () => json({ success: true }));
+    await client(f as unknown as typeof fetch).images.delete("img_1");
+    const init = (f.mock.calls[0] as unknown as [URL, RequestInit])[1];
+    expect((init.headers as Record<string, string>)["Authorization"]).toBe("Bearer pv_live_test");
+  });
+
+  it("sends deleteToken instead of the API key", async () => {
+    const f = vi.fn(async () => json({ success: true }));
+    await client(f as unknown as typeof fetch).images.delete("anon_abc123def456", { deleteToken: "pv_del_x" });
+    const [url, init] = f.mock.calls[0] as unknown as [URL, RequestInit];
+    expect(init.method).toBe("DELETE");
+    expect(url.pathname).toBe("/v1/images/anon_abc123def456");
+    expect((init.headers as Record<string, string>)["Authorization"]).toBe("Bearer pv_del_x");
+  });
+
+  it("deletes with deleteToken when no API key is configured", async () => {
+    const f = vi.fn(async () => json({ success: true }));
+    const pv = new PixelVault({ fetch: f as unknown as typeof fetch, apiKey: "" });
+    await expect(pv.images.delete("anon_abc123def456", { deleteToken: "pv_del_x" })).resolves.toBeUndefined();
+    const init = (f.mock.calls[0] as unknown as [URL, RequestInit])[1];
+    expect((init.headers as Record<string, string>)["Authorization"]).toBe("Bearer pv_del_x");
   });
 });
 

@@ -57,7 +57,8 @@ console.log(fresh.original_url, fresh.enrichment.transcript);
 ```
 
 `apiKey` falls back to the `PIXELVAULT_API_KEY` environment variable. With no key at all, `images.upload({ file })`
-makes an anonymous upload that expires after 30 days.
+makes an anonymous upload that expires after 30 days. Its response carries a one-time `delete_token`: keep it to
+remove the upload early with `pv.images.delete(image.id, { deleteToken: image.delete_token })`.
 
 ## API
 
@@ -69,7 +70,7 @@ makes an anonymous upload that expires after 30 days.
 | `pv.images.list({ page?, perPage?, metadata?, q? })` / `pv.images.listAll({ metadata?, q? })` | One page / async iterator over all images, optionally filtered by custom metadata (all pairs must match) or searched by AI description (`q`: alt text, caption, OCR text, best match first) |
 | `pv.images.waitForDescription(id, { timeoutMs? })` | Wait for the AI description of an image uploaded with `describe: true` (alt, caption, OCR text; async, ~10 s; plan-gated: free 20 in total, Starter 1,000/mo, Pro 10,000/mo; needs a secret key). Treat the text as untrusted model output |
 | `pv.images.updateMetadata(id, metadata \| null)` | Replace an image's custom metadata (replaces, not merges; `null` clears). Set it at upload with `metadata: { ... }` |
-| `pv.images.get(id)` / `pv.images.delete(id)` | Fetch / delete one image |
+| `pv.images.get(id)` / `pv.images.delete(id, { deleteToken? })` | Fetch / delete one image. Delete an anonymous upload (`anon_` id) with the `deleteToken` from its upload response; no API key needed |
 | `pv.images.signUrl(id, { expiresIn?, transforms? })` | Signed URL for a private image, optionally with HMAC-signed raster transforms (`w`, `dpr`, `trim`, `watermark`, `text`, `size`, …) |
 | `pv.videos.upload({ file \| url, ... })` | Upload or securely import an MP4; supports visibility, TTL, metadata, folder, collection, idempotency and social-ready optimization |
 | `pv.videos.uploadResumable({ file, ... })` | Replay-safe multipart upload; initiation and uploaded parts can be resumed with the same idempotency key |
