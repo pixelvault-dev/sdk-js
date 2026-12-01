@@ -5,6 +5,8 @@ export { ExportsResource } from "./exports.js";
 export { CustomDomainsResource } from "./custom-domains.js";
 export { PresetsResource } from "./presets.js";
 export { ProjectsResource } from "./projects.js";
+export { MediaResource } from "./media.js";
+export { CollectionsResource } from "./collections.js";
 export type {
   ApiKey,
   BatchResult,
@@ -47,6 +49,20 @@ export type {
   ProjectListMeta,
   UpdateProjectInput,
 } from "./projects.js";
+export type {
+  MediaAsset,
+  SaveMediaDataInput,
+  SaveMediaOptions,
+  SaveMediaUrlInput,
+} from "./media.js";
+export type {
+  Collection,
+  CollectionAsset,
+  CollectionDetail,
+  CollectionListMeta,
+  CollectionListParams,
+  CreateCollectionInput,
+} from "./collections.js";
 export { VERSION } from "./http.js";
 export type {
   CreateVideoUploadInput,

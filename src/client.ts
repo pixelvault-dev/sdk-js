@@ -6,6 +6,8 @@ import { ExportsResource } from "./exports.js";
 import { CustomDomainsResource } from "./custom-domains.js";
 import { PresetsResource, type SignUrlTransforms } from "./presets.js";
 import { ProjectsResource } from "./projects.js";
+import { MediaResource } from "./media.js";
+import { CollectionsResource } from "./collections.js";
 import type { components, operations } from "./generated/schema.js";
 
 export type Image = components["schemas"]["Image"];
@@ -172,6 +174,8 @@ export class PixelVault {
   readonly customDomains: CustomDomainsResource;
   readonly presets: PresetsResource;
   readonly projects: ProjectsResource;
+  readonly media: MediaResource;
+  readonly collections: CollectionsResource;
 
   constructor(options: ClientOptions = {}) {
     this.cfg = {
@@ -190,6 +194,8 @@ export class PixelVault {
     this.customDomains = new CustomDomainsResource(this.cfg);
     this.presets = new PresetsResource(this.cfg);
     this.projects = new ProjectsResource(this.cfg);
+    this.media = new MediaResource(this.cfg);
+    this.collections = new CollectionsResource(this.cfg);
   }
 
   /**
