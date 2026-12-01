@@ -915,3 +915,85 @@ describe("presets, projects, and signed transforms", () => {
     });
   });
 });
+
+describe("media.save", () => {
+  it("posts a URL with snake_case options and the retry key", async () => {
+    const f = vi.fn(async () => json({ data: { id: "vid_1", kind: "video" } }, 201));
+    const asset = await client(f as unknown as typeof fetch).media.save({
+      url: "https://replicate.delivery/out.mp4",
+      socialReady: true,
+      collectionId: "col_1",
+      idempotencyKey: "run-7f3a",
+    });
+    expect(asset).toMatchObject({ kind: "video" });
+    const [url, init] = f.mock.calls[0] as unknown as [URL, RequestInit];
+    expect(url.pathname).toBe("/v1/media");
+    expect(JSON.parse(init.body as string)).toEqual({
+      url: "https://replicate.delivery/out.mp4",
+      collection_id: "col_1",
+      social_ready: true,
+    });
+    expect(init.headers).toMatchObject({ "Idempotency-Key": "run-7f3a" });
+  });
+
+  it("sends base64 data and requires exactly one source", async () => {
+    const f = vi.fn(async () => json({ data: { id: "img_1", kind: "image" } }, 201));
+    const pv = client(f as unknown as typeof fetch);
+    await pv.media.save({ data: "data:image/png;base64,iVBOR", filename: "a.png" });
+    const init = (f.mock.calls[0] as unknown as [URL, RequestInit])[1];
+    expect(JSON.parse(init.body as string)).toEqual({ data: "data:image/png;base64,iVBOR", filename: "a.png" });
+    expect(init.headers).not.toHaveProperty("Idempotency-Key");
+    await expect(pv.media.save({} as never)).rejects.toThrow(TypeError);
+    await expect(pv.media.save({ url: "https://a/b.png", data: "iVBOR" } as never)).rejects.toThrow(TypeError);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("collections", () => {
+  const col = {
+    id: "col_1",
+    type: "ci_build",
+    name: "gh-run-42",
+    visibility: "public",
+    metadata: { pr_number: 42 },
+    expires_at: null,
+    closed_at: null,
+    created_at: "2026-12-01T00:00:00Z",
+  };
+
+  it("creates, gets and closes", async () => {
+    const f = vi
+      .fn()
+      .mockResolvedValueOnce(json({ data: col }, 201))
+      .mockResolvedValueOnce(json({ data: { ...col, assets: [{ id: "vid_1", kind: "video" }], images: [] } }))
+      .mockResolvedValueOnce(json({ data: { ...col, closed_at: "2026-12-01T01:00:00Z" } }));
+    const pv = client(f as unknown as typeof fetch);
+
+    await expect(pv.collections.create({ type: "ci_build", name: "gh-run-42", expiresIn: 600 })).resolves.toMatchObject({
+      id: "col_1",
+    });
+    await expect(pv.collections.get("col_1")).resolves.toMatchObject({ assets: [{ kind: "video" }] });
+    await expect(pv.collections.close("col_1")).resolves.toMatchObject({ closed_at: "2026-12-01T01:00:00Z" });
+
+    const calls = f.mock.calls as unknown as [URL, RequestInit][];
+    expect(JSON.parse(calls[0][1].body as string)).toEqual({ type: "ci_build", name: "gh-run-42", expires_in: 600 });
+    expect(calls[2][0].pathname).toBe("/v1/collections/col_1/close");
+    expect(calls[2][1]).toMatchObject({ method: "POST" });
+  });
+
+  it("listAll walks pages with the filters and stops at total", async () => {
+    const f = vi
+      .fn()
+      .mockResolvedValueOnce(json({ data: [col, { ...col, id: "col_2" }], meta: { page: 1, per_page: 2, total: 3 } }))
+      .mockResolvedValueOnce(json({ data: [{ ...col, id: "col_3" }], meta: { page: 2, per_page: 2, total: 3 } }));
+    const pv = client(f as unknown as typeof fetch);
+
+    const ids: string[] = [];
+    for await (const c of pv.collections.listAll({ type: "ci_build", perPage: 2 })) ids.push(c.id);
+
+    expect(ids).toEqual(["col_1", "col_2", "col_3"]);
+    expect(f).toHaveBeenCalledTimes(2);
+    const first = (f.mock.calls[0] as unknown as [URL, RequestInit])[0];
+    expect(Object.fromEntries(first.searchParams)).toEqual({ type: "ci_build", page: "1", per_page: "2" });
+  });
+});

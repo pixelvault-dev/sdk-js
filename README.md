@@ -85,6 +85,8 @@ remove the upload early with `pv.images.delete(image.id, { deleteToken: image.de
 | `pv.audio.get(id)` / `.list(...)` / `.listAll(...)` / `.delete(id)` | Audio and transcript discovery/lifecycle by stable `aud_` ID |
 | `pv.audio.update(id, { metadata?, folder?, collectionId? })` / `.signUrl(id, ...)` | Replace organization fields or mint fresh private original/transcript URLs |
 | `pv.exports.start()` / `.wait(jobId)` / `.download(jobId)` | Owner-authenticated tar export of non-expired images, videos, available derivatives and `manifest.json` relationships |
+| `pv.media.save({ url \| data, filename?, visibility?, expiresIn?, metadata?, idempotencyKey?, ... })` | Save an image, PDF, video or audio file from a URL or base64 without choosing the endpoint (detected from its bytes; check `kind`), e.g. to keep an AI output link before it expires |
+| `pv.collections.list({ type?, name?, page?, perPage? })` / `.listAll(...)` / `.create({ type, name?, visibility?, expiresIn?, metadata? })` / `.get(id)` / `.close(id)` | Group media into typed collections (a CI run, a generation set, an album); `create` reuses the collection with the same type + name, `get` returns every member in `assets`, `close` on a `ci_build` collection deletes its media |
 | `pv.usage.get()` | Plan, usage, limits and what is left this month (including generation credits) |
 | `pv.keys.list()` / `.create({ label?, environment? })` / `.revoke(id)` | Manage your API keys (secret keys only) |
 | `pv.customDomains.list()` / `.create(hostname)` / `.refresh(id)` / `.delete(id)` | Manage the active project's custom domains and inspect account plan capacity |
