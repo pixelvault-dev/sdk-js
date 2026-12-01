@@ -38,3 +38,13 @@ jobs:
       - run: npm run generate
       - name: Fail if the API spec moved since the last sync
         run: git diff --exit-code -- spec src/generated
+
+  spec-coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Fail if the live API has an operation the SDK neither wraps nor ignores
+        run: npm run check-coverage
