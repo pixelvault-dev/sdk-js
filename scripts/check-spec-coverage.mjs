@@ -12,6 +12,7 @@ const IGNORED = new Set([
   // Dashboard-session (JWT) endpoints; an API key is rejected.
   "dashboard_upload", "dashboard_delete_image", "dashboard_list_images", "dashboard_describe_image",
   "dashboard_list_tags", "dashboard_update_upload", "claim_upload",
+  "dashboard_bulk_delete_images", "dashboard_get_views", "dashboard_import_url",
   // The anonymous playground behind the browser tools.
   "playground_upload", "playground_generate", "playground_video_upload", "playground_audio_upload",
   // Billing: a person pays or cancels, so it is a dashboard/portal flow, not an SDK call.
@@ -19,7 +20,7 @@ const IGNORED = new Set([
   // Health and the CDN itself (a plain GET on the image URL).
   "health_check", "serve_image",
   // Advanced image, webhook and share-link surfaces are not wrapped yet.
-  "describe_image", "edit_image", "list_image_tags",
+  "describe_image", "edit_image", "list_image_tags", "get_views",
   "list_webhooks", "create_webhook", "update_webhook", "delete_webhook", "rotate_webhook_secret",
   "list_webhook_deliveries",
   "create_share_link", "list_share_links", "get_share_link", "revoke_share_link", "unlock_share_link",

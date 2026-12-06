@@ -109,7 +109,7 @@ export interface paths {
          *
          *     **Private images:** `visibility=private` (secret key) stores the image behind a signed URL; the response `url` is signed for `sign_expires_in` seconds and carries `signed_expires`. The free plan includes 100 private assets per project; paid plans are unlimited.
          *
-         *     **Optimized URL:** keyed public uploads of raster images (not SVG, GIF or private) also return `optimized_url`, the same image as WebP/AVIF at quality 85.
+         *     **Optimized and preview URLs:** keyed public uploads of raster images (not SVG, GIF, PDF or private) also return `optimized_url`, the same image as WebP/AVIF at quality 85, and `preview_url`, a 640 px wide WebP/AVIF preview for checking the result without downloading the original.
          *
          *     The response also carries `visibility`. A successful new upload emits the `media.created` webhook (`source` `upload` or `url_import`).
          */
@@ -132,6 +132,26 @@ export interface paths {
          * @description The AI tags on the project's described images with how many images carry each, most used first (at most 40). Filter the image list with `list_images` and `tag=`.
          */
         get: operations["list_image_tags"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/images/views": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * How often the project's files were viewed
+         * @description Views of the project's files over the last 7, 30 or 90 days: a daily series split into views on other sites and direct opens, the sites and countries they came from, and the most viewed files (or one file with `file=`). A view is a file actually delivered by the CDN; loads from PixelVault's own pages (the dashboard, share pages) are not counted. Counts are estimates from sampled traffic. Per-file counts start on the date in `per_file_since`. Reports are cached for up to an hour. The free plan covers 7 and 30 days; 90 days needs Starter or Pro. Needs a secret key; the project is the key's. The dashboard's Views page shows the same report.
+         */
+        get: operations["get_views"];
         put?: never;
         post?: never;
         delete?: never;
@@ -213,15 +233,24 @@ export interface paths {
         put?: never;
         /**
          * Generate an image from a text prompt
-         * @description Create an image from a text prompt with a Cloudflare Workers AI model and host it in one call. Returns the same payload as an upload (CDN URL with no fixed expiry, dimensions, `optimized_url`) plus a `generation` block. Free-plan retention still applies. Requires a **secret** key and a **verified email**.
+         * @description Create an image from a text prompt and host it in one call. The default model runs on Cloudflare Workers AI; the premium models run through OpenRouter. Returns the same payload as an upload (CDN URL with no fixed expiry, dimensions, `optimized_url`, `preview_url`) plus a `generation` block. Free-plan retention still applies. Requires a **secret** key and a **verified email**.
          *
-         *     Models and credits per image:
+         *     Models and credits per image (all 1024×1024):
          *
          *     - `flux-1-schnell` (FLUX.1 schnell, default): 1 credit, all plans
          *     - `sdxl-lightning`, `sdxl-base` (Stable Diffusion XL, beta): 1 credit, Starter and Pro
          *     - `lucid-origin`, `phoenix-1.0` (Leonardo): 20 credits, Starter and Pro
+         *     - `nano-banana-2-lite` (Nano Banana 2 Lite), `nano-banana-2.1` (Nano Banana 2.1): 30 credits, Starter and Pro
+         *     - `nano-banana` (Nano Banana, Gemini 2.5 Flash Image): 35 credits, Starter and Pro
+         *     - `nano-banana-2` (Nano Banana 2): 60 credits, Starter and Pro
+         *     - `nano-banana-pro` (Nano Banana Pro): 115 credits, Starter and Pro
+         *     - `gpt-image-2` (GPT Image 2): 190 credits, Starter and Pro
+         *
+         *     **Timing:** the Workers AI and Gemini models answer in about 3-15 seconds; `gpt-image-2` takes about 90 seconds, so allow a 2-minute client timeout. **Privacy:** prompts for the Google models are routed only to zero-data-retention endpoints; `gpt-image-2` only to endpoints that don't train on prompts.
          *
          *     **Credits:** each plan includes a monthly grant (10 Free, 300 Starter, 1,500 Pro) that resets on the 1st (UTC). Check what is left with `get_usage` (`generation.credits_remaining`). Credits are reserved before the model runs and refunded if generation or storage fails, so a failed call costs nothing. A generated image also counts toward the upload and storage quotas, and a request that would be refused for plan, quota, credit or validation reasons never runs the model.
+         *
+         *     **Alt text:** `describe: true` starts an AI description (alt text, caption, OCR text, tags) of the new image, as on upload: the response has `description.status` `pending`; poll `get_image` until it is `done`. It uses the plan's description allowance, not generation credits; if it cannot start, the image is still generated and the response carries `describe_skipped`.
          *
          *     Prompts that clearly ask for adult content are refused (see the [Terms](https://pixelvault.dev/terms/)). Do not retry a 402. A successful generation emits `media.created` with `source: generation`.
          */
@@ -359,7 +388,9 @@ export interface paths {
         head?: never;
         /**
          * Update a project
-         * @description Rename a project and/or toggle `strict_transforms` (presets-only CDN transform enforcement). Provide at least one field.
+         * @description Rename a project, toggle `strict_transforms` (presets-only CDN transform enforcement), and/or change its `brand`. Provide at least one field.
+         *
+         *     **Brand style:** `brand.style` (up to 600 characters) is put in front of every `generate_image` prompt in the project, so every agent and tool generating for it gets the same look. Fields you don't send keep their value: `{"brand": {"style": null}}` removes the style, `{"brand": null}` clears the whole brand. A generation request skips the style with `apply_style: false`.
          */
         patch: operations["update_project"];
         trace?: never;
@@ -1355,11 +1386,51 @@ export interface paths {
          * Upload an image or PDF from a signed-in session
          * @description Store one image or PDF document for the signed-in account. Authenticates with a dashboard session token (JWT), **not** an API key: this is what the web dashboard and converter tools call, so a person who has never been issued a key can still add media. PDFs are served as forced downloads. The upload lands in the account's default project and counts toward its quotas. Limited to 200 uploads per hour per account.
          *
-         *     `visibility=private` follows `upload_image`'s rules: the file is served only through signed URLs, the Free plan holds at most 100 private assets, and `url` is a signed URL valid for 1 hour (`signed_expires`).
+         *     `visibility=private` follows `upload_image`'s rules: the file is served only through signed URLs, the Free plan holds at most 100 private assets, and `url` is a signed URL valid for 1 hour (`signed_expires`). At that cap a `dedupe` match on an existing private file is still returned; only a new private file is refused.
          *
-         *     Deliberately narrow: one file per request, no folder, TTL or URL import. Callers that need those should use `upload_image` with an API key.
+         *     `expires_in` and `dedupe` work as on `upload_image`. Still one file per request, with no folder, metadata, `Idempotency-Key` or URL import: callers that need those should use `upload_image` with an API key.
          */
         post: operations["dashboard_upload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/uploads/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import an image or PDF from an HTTPS URL (signed-in session)
+         * @description Fetch a remote HTTPS image or PDF and store it in the signed-in account's active project. Authenticates with a dashboard session token (JWT), **not** an API key.
+         */
+        post: operations["dashboard_import_url"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/uploads/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete up to 50 media assets in one request (signed-in session)
+         * @description Delete up to 50 media items belonging to the signed-in account's active project. Authenticates with a dashboard session token (JWT), **not** an API key. Foreign or missing ids are silently ignored.
+         */
+        post: operations["dashboard_bulk_delete_images"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1378,6 +1449,26 @@ export interface paths {
          * @description The AI tags on the signed-in account's described images with how many images carry each, most used first (at most 40). Authenticates with a dashboard session token (JWT), **not** an API key. The dashboard uses it for its tag filter bar; filter the list with `dashboard_list_images` and `tag=`.
          */
         get: operations["dashboard_list_tags"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/uploads/views": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * How often the project's files were viewed (signed-in session)
+         * @description Views of the project's files over the last 7, 30 or 90 days: a daily series split into views on other sites and direct opens, the sites and countries they came from, and the most viewed files (or one file with `file=`). A view is a file actually delivered by the CDN; loads from PixelVault's own pages (the dashboard, share pages) are not counted. Counts are estimates from sampled traffic. Per-file counts start on the date in `per_file_since`. Reports are cached for up to an hour. The free plan covers 7 and 30 days; 90 days needs Starter or Pro. Authenticates with a dashboard session token (JWT), **not** an API key (keyed callers use `get_views`); the project comes from the `X-PixelVault-Project-Id` header (default: the oldest project).
+         */
+        get: operations["dashboard_get_views"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1873,6 +1964,14 @@ export interface components {
              */
             origin: "api" | "dashboard" | "mcp" | "cli";
         };
+        /** @description The project's brand settings. Every field is present; null when unset. */
+        ProjectBrand: {
+            /**
+             * @description Text put in front of every `generate_image` prompt in the project (unless the request sends `apply_style: false`), so every agent and tool generating for it gets the same look. Null when no style is set.
+             * @example flat vector illustration, deep navy background, teal and orange accents, minimal, no text
+             */
+            style: string | null;
+        };
         /** @description A hosted image or PDF document. Upload responses (`upload_image`, `generate_image`, `edit_image`) and `update_image_metadata` also carry `visibility` and, for private images, `signed_expires` (Unix seconds when the signed `url` stops working). */
         Image: {
             /**
@@ -1906,6 +2005,12 @@ export interface components {
              * @example https://img.pixelvault.dev/proj_xyz789/img_abc123.jpg?fmt=auto&q=85
              */
             optimized_url?: string;
+            /**
+             * Format: uri
+             * @description Present whenever `optimized_url` is: a small preview of the image (the `m` size preset, 640 px wide and never upscaled, as WebP or AVIF): `url` plus `?size=m&fmt=auto`. Use it to check an upload or a generation without downloading the original.
+             * @example https://img.pixelvault.dev/proj_xyz789/img_abc123.jpg?size=m&fmt=auto
+             */
+            preview_url?: string;
             /**
              * @description Detected from the file's bytes, not the declared type: `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `image/avif`, `image/svg+xml` or `application/pdf`.
              * @example image/jpeg
@@ -3745,6 +3850,159 @@ export interface operations {
             };
         };
     };
+    get_views: {
+        parameters: {
+            query?: {
+                /** @description Length of the period, ending today (UTC). 90 needs a paid plan. */
+                days?: 7 | 30 | 90;
+                /** @description Report on one file of the project (its id, e.g. `img_abc123`). */
+                file?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The views report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data?: {
+                            /** @example 30 */
+                            days?: number;
+                            /**
+                             * Format: date
+                             * @example 2026-11-06
+                             */
+                            since?: string;
+                            /** Format: date-time */
+                            until?: string;
+                            /** @example 7900 */
+                            total?: number;
+                            /**
+                             * @description The equally long period before; null for 90 days.
+                             * @example 5900
+                             */
+                            previous_total?: number | null;
+                            daily?: {
+                                /** Format: date */
+                                date?: string;
+                                /** @description Views on other sites. */
+                                sites?: number;
+                                /** @description Views with no referring site (links opened directly, apps). */
+                                direct?: number;
+                            }[];
+                            /** @description At most 10, most views first. */
+                            sites?: {
+                                /** @example github.com */
+                                host?: string;
+                                /** @example 3790 */
+                                views?: number;
+                            }[];
+                            /** @example 12 */
+                            sites_count?: number;
+                            /** @description Views from sites past the first 10 and from local or unrecognisable referrers. */
+                            other_sites?: number;
+                            direct?: number;
+                            countries?: {
+                                /** @example US */
+                                country?: string;
+                                views?: number;
+                            }[];
+                            /** @description The 20 most viewed files (absent with `file=`). Deleted files keep their counts with null metadata. */
+                            files?: {
+                                id?: string;
+                                views?: number;
+                                top_site?: string | null;
+                                filename?: string | null;
+                                mime_type?: string | null;
+                                /** @description The file's public URL; null for private files. */
+                                url?: string | null;
+                                /** @description Small public thumbnail; null for private files, audio and documents. */
+                                thumbnail_url?: string | null;
+                            }[];
+                            /** @description The file asked for with `file=`. */
+                            file?: {
+                                id?: string;
+                                filename?: string | null;
+                                mime_type?: string | null;
+                                /** @description The file's public URL; null for private files. */
+                                url?: string | null;
+                                /** @description Small public thumbnail; null for private files, audio and documents. */
+                                thumbnail_url?: string | null;
+                            };
+                            /**
+                             * Format: date
+                             * @example 2026-12-05
+                             */
+                            per_file_since?: string;
+                        };
+                    };
+                };
+            };
+            /** @description `validation_error`: `days` is not 7, 30 or 90, or `file` is not a file id. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `missing_api_key`: no `Authorization` header. `invalid_api_key`: the header is not `Bearer pv_live_…`/`pv_test_…`/`pv_pub_…`, or the key is unknown or revoked. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `views_history_requires_paid_plan`: 90 days asked for on the free plan. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `publishable_key_forbidden`: publishable keys (`pv_pub_`) can only upload images; use a secret key. `account_suspended`: the account is suspended. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `rate_limit_exceeded`: more than 60 requests per minute for this key (or dashboard session) or 300 per minute for the project. Honour `Retry-After`. */
+            429: {
+                headers: {
+                    "Retry-After": components["headers"]["Retry-After"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `views_unavailable`: the view counts could not be read; retry in a few minutes. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     describe_image: {
         parameters: {
             query?: never;
@@ -4093,12 +4351,12 @@ export interface operations {
                      */
                     prompt: string;
                     /**
-                     * @description Model id. Credits per image: flux-1-schnell 1, sdxl-lightning 1, sdxl-base 1, lucid-origin 20, phoenix-1.0 20. The free plan can use flux-1-schnell only; the SDXL models are in beta.
+                     * @description Model id. Credits per image: flux-1-schnell 1, sdxl-lightning 1, sdxl-base 1, lucid-origin 20, phoenix-1.0 20, nano-banana-2-lite 30, nano-banana-2.1 30, nano-banana 35, nano-banana-2 60, nano-banana-pro 115, gpt-image-2 190. The free plan can use flux-1-schnell only; the SDXL models are in beta.
                      * @default flux-1-schnell
                      * @example flux-1-schnell
                      * @enum {string}
                      */
-                    model?: "flux-1-schnell" | "sdxl-lightning" | "sdxl-base" | "lucid-origin" | "phoenix-1.0";
+                    model?: "flux-1-schnell" | "sdxl-lightning" | "sdxl-base" | "lucid-origin" | "phoenix-1.0" | "nano-banana-2-lite" | "nano-banana-2.1" | "nano-banana" | "nano-banana-2" | "nano-banana-pro" | "gpt-image-2";
                     /**
                      * @description Optional folder (letters, numbers, hyphens, underscores; max 64 chars).
                      * @example heroes
@@ -4117,6 +4375,16 @@ export interface operations {
                      * @default 3600
                      */
                     sign_expires_in?: number;
+                    /**
+                     * @description Start an AI description (alt text, caption, OCR text, tags) of the generated image in the background. Uses the plan's description allowance; poll `get_image` for the result.
+                     * @default false
+                     */
+                    describe?: boolean;
+                    /**
+                     * @description When the project has a brand style (`brand.style`, set with `update_project`), it is put in front of `prompt`, separated by a blank line. Send `false` to generate from `prompt` alone. Style and prompt together must fit in 2,000 characters.
+                     * @default true
+                     */
+                    apply_style?: boolean;
                 };
             };
         };
@@ -4149,12 +4417,17 @@ export interface operations {
                                  * @example 9
                                  */
                                 credits_remaining?: number;
+                                /**
+                                 * @description True when the project's brand style was put in front of the prompt.
+                                 * @example true
+                                 */
+                                style_applied?: boolean;
                             };
                         };
                     };
                 };
             };
-            /** @description `validation_error`: missing or too long prompt, unknown model, or bad `visibility`, `expires_in` or `sign_expires_in`. `invalid_folder`: bad folder name. */
+            /** @description `validation_error`: missing or too long prompt (including the project's brand style, unless `apply_style` is false), unknown model, or bad `visibility`, `expires_in`, `sign_expires_in` or `apply_style`. `invalid_folder`: bad folder name. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4190,7 +4463,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `prompt_rejected`: the prompt was refused (for example, it clearly asks for adult content). */
+            /** @description `prompt_rejected`: the prompt was refused, by PixelVault (for example, it clearly asks for adult content) or by the model's own safety filter. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -4199,7 +4472,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `rate_limit_exceeded`: 60 generations per hour per account, the day's overall generation capacity, or the per-key request limit. Honour `Retry-After`; credits are not spent. */
+            /** @description `rate_limit_exceeded`: 60 generations per hour per account, 1,000 credits a day per account on the premium (OpenRouter) models, the day's overall generation capacity, or the per-key request limit. Honour `Retry-After`; credits are not spent. */
             429: {
                 headers: {
                     "Retry-After": components["headers"]["Retry-After"];
@@ -4220,7 +4493,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `generation_unavailable`: image generation is temporarily unavailable. Credits are refunded; safe to retry. */
+            /** @description `generation_unavailable`: image generation, or the selected model's provider, is temporarily unavailable (sometimes with a `Retry-After`). Credits are refunded; safe to retry. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4384,7 +4657,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `source_not_editable`: the source is not JPEG, PNG, WebP, AVIF or GIF, or is larger than 20 MB. `prompt_rejected`: the instruction was refused. */
+            /** @description `source_not_editable`: the source is not JPEG, PNG, WebP, AVIF or GIF, is larger than 20 MB, or is wider or taller than about 8:1 (the model needs at least 64 px on each side after fitting it into 511 px). `prompt_rejected`: the instruction was refused. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -4850,6 +5123,7 @@ export interface operations {
                              * @example false
                              */
                             strict_transforms: boolean;
+                            brand: components["schemas"]["ProjectBrand"];
                             /** Format: date-time */
                             created_at: string;
                             /**
@@ -4918,6 +5192,7 @@ export interface operations {
                                 name: string;
                                 /** @example false */
                                 strict_transforms: boolean;
+                                brand: components["schemas"]["ProjectBrand"];
                                 /** Format: date-time */
                                 created_at: string;
                             };
@@ -5047,6 +5322,11 @@ export interface operations {
                      * @example true
                      */
                     strict_transforms?: boolean;
+                    /** @description Brand fields to change. A field set to null (or an empty string) is removed; `null` clears the whole brand. Unknown fields are rejected. */
+                    brand?: {
+                        /** @example flat vector illustration, deep navy background, teal and orange accents, minimal, no text */
+                        style?: string | null;
+                    } | null;
                 };
             };
         };
@@ -5065,13 +5345,14 @@ export interface operations {
                             name: string;
                             /** @example true */
                             strict_transforms: boolean;
+                            brand: components["schemas"]["ProjectBrand"];
                             /** Format: date-time */
                             created_at: string;
                         };
                     };
                 };
             };
-            /** @description `invalid_json` or `validation_error`: provide a valid `name` and/or boolean `strict_transforms`. */
+            /** @description `invalid_json` or `validation_error`: provide a valid `name`, a boolean `strict_transforms` and/or a `brand` object (only `style`, up to 600 characters). */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -10523,6 +10804,8 @@ export interface operations {
                 tag?: string;
                 /** @description Comma-separated image ids (at most 20): return only these of the caller's own images. Read-only; the dashboard uses it to watch a pending AI description finish. */
                 ids?: string;
+                /** @description Ordering of results: `newest` (default) or `largest` (by file size descending). */
+                sort?: "newest" | "largest";
                 /** @description Images per page (max 50). */
                 limit?: number;
                 /** @description Images to skip (max 100,000). */
@@ -10558,7 +10841,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description `validation_error`: `q` longer than 100 characters, more than 20 or malformed `ids`, or an invalid `tag`. */
+            /** @description `validation_error`: `q` longer than 100 characters, more than 20 or malformed `ids`, an invalid `tag`, or a `sort` other than `newest` or `largest`. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -10618,10 +10901,87 @@ export interface operations {
                      * @enum {string}
                      */
                     visibility?: "public" | "private";
+                    /**
+                     * @description Optional auto-expiry in seconds (60–2592000, i.e. 1 minute to 30 days). The file is deleted by an hourly sweep after this time, so removal can lag the TTL by up to about two hours; the response carries `expires_at`. Omit for a permanent upload.
+                     * @example 604800
+                     */
+                    expires_in?: number;
+                    /**
+                     * @description Set to `true` to reuse an existing file instead of storing a duplicate: when this project already has one with identical bytes, the same visibility and folder, and a lifetime at least as long as requested (a permanent file satisfies any `expires_in`), that file is returned (200, `deduplicated: true`) and nothing is stored or counted. Best-effort: simultaneous uploads of the same bytes can each be stored.
+                     * @example true
+                     * @enum {string}
+                     */
+                    dedupe?: "true" | "false";
                 };
             };
         };
         responses: {
+            /** @description Nothing new was stored: a `dedupe` match. The body describes the existing file (its own visibility, `expires_at`, size and filename), carries `deduplicated: true`, and no description is started. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data?: {
+                            /** @example img_abc123 */
+                            id?: string;
+                            /**
+                             * @example image
+                             * @enum {string}
+                             */
+                            kind?: "image" | "document";
+                            /**
+                             * Format: uri
+                             * @description CDN URL; a signed URL valid for 1 hour when private.
+                             * @example https://img.pixelvault.dev/proj_xyz789/img_abc123.png
+                             */
+                            url?: string;
+                            /**
+                             * Format: uri
+                             * @description Same asset on the project's active custom domain; omitted when none is ready.
+                             * @example https://media.example.com/img_abc123.png
+                             */
+                            branded_url?: string;
+                            /**
+                             * @example public
+                             * @enum {string}
+                             */
+                            visibility?: "public" | "private";
+                            /**
+                             * @description Present when private: Unix seconds when the signed `url` stops working.
+                             * @example 1795000000
+                             */
+                            signed_expires?: number;
+                            /**
+                             * Format: date-time
+                             * @description Present when the file has an auto-expiry (from `expires_in`, or the reused file's own on a `dedupe` match): when the hourly sweep may delete it.
+                             * @example 2026-12-11T10:00:00.000Z
+                             */
+                            expires_at?: string;
+                            /**
+                             * @description Present (`true`) only when a `dedupe` match returned an existing file (HTTP 200).
+                             * @example true
+                             */
+                            deduplicated?: boolean;
+                            /** @example image/png */
+                            mime_type?: string;
+                            /** @example 51234 */
+                            size?: number;
+                            /** @example screenshot.png */
+                            filename?: string;
+                            /** @example proj_xyz789 */
+                            project_id?: string;
+                            description?: components["schemas"]["DashboardDescription"];
+                            /**
+                             * @description Present only when describe was requested and no description was started.
+                             * @enum {string}
+                             */
+                            describe_skipped?: "quota" | "email_unverified" | "busy" | "unsupported_type" | "too_large" | "unavailable" | "secret_key_required";
+                        };
+                    };
+                };
+            };
             /** @description Image stored */
             201: {
                 headers: {
@@ -10659,6 +11019,17 @@ export interface operations {
                              * @example 1795000000
                              */
                             signed_expires?: number;
+                            /**
+                             * Format: date-time
+                             * @description Present when the file has an auto-expiry (from `expires_in`, or the reused file's own on a `dedupe` match): when the hourly sweep may delete it.
+                             * @example 2026-12-11T10:00:00.000Z
+                             */
+                            expires_at?: string;
+                            /**
+                             * @description Present (`true`) only when a `dedupe` match returned an existing file (HTTP 200).
+                             * @example true
+                             */
+                            deduplicated?: boolean;
                             /** @example image/png */
                             mime_type?: string;
                             /** @example 51234 */
@@ -10677,7 +11048,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description `missing_file`: no `file` field. `invalid_file`: the bytes are not a supported image or PDF. `validation_error`: `visibility` is not `public` or `private`. */
+            /** @description `missing_file`: no `file` field. `invalid_file`: the bytes are not a supported image or PDF. `validation_error`: `visibility` is not `public` or `private`, `expires_in` is not an integer from 60 to 2592000, or `dedupe` is not `true` or `false`. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -10754,6 +11125,195 @@ export interface operations {
             };
         };
     };
+    dashboard_import_url: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Format: uri
+                     * @description Public HTTPS image or PDF URL to fetch and host.
+                     */
+                    url: string;
+                    /**
+                     * @default public
+                     * @enum {string}
+                     */
+                    visibility?: "public" | "private";
+                    /** @description Optional auto-delete TTL in seconds. */
+                    expires_in?: number;
+                    /**
+                     * @description Reuse an existing identical file in this project.
+                     * @default false
+                     */
+                    dedupe?: boolean;
+                    /**
+                     * @description Generate AI alt text and tags when available.
+                     * @default false
+                     */
+                    describe?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Existing identical asset reused (`deduplicated: true`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Remote asset imported and stored. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `missing_url`, `invalid_url`, `blocked_host`, `url_fetch_failed`, `invalid_file`, or `validation_error`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `unauthorized`: no dashboard session, or it is invalid or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `private_limit_reached`, `storage_limit_reached`, or `upload_limit_reached`. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `email_verification_required` or `account_suspended`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `project_not_found`: `X-PixelVault-Project-Id` is not owned by this account. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `rate_limit_exceeded`: upload rate limit reached. */
+            429: {
+                headers: {
+                    "Retry-After": components["headers"]["Retry-After"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `temporarily_unavailable`: storage did not accept the file after several retries; nothing was saved. Safe to retry after `Retry-After` (10 seconds). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    dashboard_bulk_delete_images: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    ids: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Bulk delete result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data?: {
+                            deleted_ids?: string[];
+                            deleted_count?: number;
+                            bytes_reclaimed?: number;
+                        };
+                    };
+                };
+            };
+            /** @description `validation_error`: `ids` must contain 1–50 valid asset ids. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `unauthorized`: no dashboard session, or it is invalid or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `project_not_found`: `X-PixelVault-Project-Id` is not owned by this account. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `rate_limit_exceeded`: dashboard write rate limit reached. */
+            429: {
+                headers: {
+                    "Retry-After": components["headers"]["Retry-After"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     dashboard_list_tags: {
         parameters: {
             query?: never;
@@ -10794,6 +11354,159 @@ export interface operations {
                     "Retry-After": components["headers"]["Retry-After"];
                     RateLimit: components["headers"]["RateLimit"];
                     "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    dashboard_get_views: {
+        parameters: {
+            query?: {
+                /** @description Length of the period, ending today (UTC). 90 needs a paid plan. */
+                days?: 7 | 30 | 90;
+                /** @description Report on one file of the project (its id, e.g. `img_abc123`). */
+                file?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The views report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data?: {
+                            /** @example 30 */
+                            days?: number;
+                            /**
+                             * Format: date
+                             * @example 2026-11-06
+                             */
+                            since?: string;
+                            /** Format: date-time */
+                            until?: string;
+                            /** @example 7900 */
+                            total?: number;
+                            /**
+                             * @description The equally long period before; null for 90 days.
+                             * @example 5900
+                             */
+                            previous_total?: number | null;
+                            daily?: {
+                                /** Format: date */
+                                date?: string;
+                                /** @description Views on other sites. */
+                                sites?: number;
+                                /** @description Views with no referring site (links opened directly, apps). */
+                                direct?: number;
+                            }[];
+                            /** @description At most 10, most views first. */
+                            sites?: {
+                                /** @example github.com */
+                                host?: string;
+                                /** @example 3790 */
+                                views?: number;
+                            }[];
+                            /** @example 12 */
+                            sites_count?: number;
+                            /** @description Views from sites past the first 10 and from local or unrecognisable referrers. */
+                            other_sites?: number;
+                            direct?: number;
+                            countries?: {
+                                /** @example US */
+                                country?: string;
+                                views?: number;
+                            }[];
+                            /** @description The 20 most viewed files (absent with `file=`). Deleted files keep their counts with null metadata. */
+                            files?: {
+                                id?: string;
+                                views?: number;
+                                top_site?: string | null;
+                                filename?: string | null;
+                                mime_type?: string | null;
+                                /** @description The file's public URL; null for private files. */
+                                url?: string | null;
+                                /** @description Small public thumbnail; null for private files, audio and documents. */
+                                thumbnail_url?: string | null;
+                            }[];
+                            /** @description The file asked for with `file=`. */
+                            file?: {
+                                id?: string;
+                                filename?: string | null;
+                                mime_type?: string | null;
+                                /** @description The file's public URL; null for private files. */
+                                url?: string | null;
+                                /** @description Small public thumbnail; null for private files, audio and documents. */
+                                thumbnail_url?: string | null;
+                            };
+                            /**
+                             * Format: date
+                             * @example 2026-12-05
+                             */
+                            per_file_since?: string;
+                        };
+                    };
+                };
+            };
+            /** @description `validation_error`: `days` is not 7, 30 or 90, or `file` is not a file id. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `unauthorized`: no dashboard session, or it is invalid or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `views_history_requires_paid_plan`: 90 days asked for on the free plan. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `project_not_found`: the `X-PixelVault-Project-Id` project is not the signed-in account's. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `rate_limit_exceeded`: more than 1,200 list requests per hour from this IP. */
+            429: {
+                headers: {
+                    "Retry-After": components["headers"]["Retry-After"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `views_unavailable`: the view counts could not be read; retry in a few minutes. */
+            503: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -11719,7 +12432,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The free plan's bandwidth ceiling was reached this month (3 GB; the allowance is 1 GB and serving continues past it until the ceiling). Images return an SVG placeholder; video, audio and documents return plain text. `Retry-After` is set; serving resumes at the monthly reset or on upgrade. */
+            /** @description The free plan's bandwidth is used up this month: the 1 GB allowance was passed and its 7-day grace window ended, or the 3 GB ceiling was reached first. Images return an SVG placeholder; video, audio and documents return plain text. `Retry-After` is set; serving resumes at the monthly reset or on upgrade. */
             429: {
                 headers: {
                     "Retry-After": components["headers"]["Retry-After"];

@@ -24,6 +24,8 @@ export interface RequestOptions {
   noAuth?: boolean;
   /** Per-call abort signal. */
   signal?: AbortSignal;
+  /** Per-attempt timeout override (ms); defaults to the client's `timeoutMs`. */
+  timeoutMs?: number;
 }
 
 const MAX_BACKOFF_MS = 30_000;
@@ -85,7 +87,7 @@ export async function request<T>(
   }
 
   for (let attempt = 0; ; attempt++) {
-    const timeout = AbortSignal.timeout(cfg.timeoutMs);
+    const timeout = AbortSignal.timeout(opts.timeoutMs ?? cfg.timeoutMs);
     const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
 
     let res: Response;

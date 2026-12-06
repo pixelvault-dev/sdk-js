@@ -91,14 +91,27 @@ export type GenerationModel =
   | "sdxl-base"
   | "lucid-origin"
   | "phoenix-1.0"
+  | "nano-banana-2-lite"
+  | "nano-banana-2.1"
+  | "nano-banana"
+  | "nano-banana-2"
+  | "nano-banana-pro"
+  | "gpt-image-2"
   | (string & {});
+
+/** Minimum per-attempt timeout for `images.generate` (gpt-image-2 takes ~90 s). */
+const GENERATE_TIMEOUT_MS = 180_000;
 
 export interface GenerateInput {
   /** What to draw (1–2000 characters). */
   prompt: string;
   /**
    * Default `flux-1-schnell` (1 credit). `sdxl-lightning` and `sdxl-base` cost 1,
-   * `lucid-origin` and `phoenix-1.0` (Leonardo) cost 20. The free plan can only use the default.
+   * `lucid-origin` and `phoenix-1.0` (Leonardo) 20, `nano-banana-2-lite` and `nano-banana-2.1` 30,
+   * `nano-banana` 35, `nano-banana-2` 60, `nano-banana-pro` 115, `gpt-image-2` 190.
+   * Every model but the default needs a paid plan (Starter or Pro). Premium models share a
+   * 1,000 credits/day account limit (429 with Retry-After). Most models answer in ~3–15 s;
+   * `gpt-image-2` takes ~90 s, so `generate` uses a per-attempt timeout of at least 180 s.
    */
   model?: GenerationModel;
   /** Optional folder name. */
@@ -299,8 +312,9 @@ class ImagesResource {
    * The result is a normal image plus `generation: { model, credits_charged, credits_remaining }`
    * with the field names exactly as the API returns them. A failed generation is refunded. Needs a
    * secret key and a verified email. Never retried after a 5xx or a network error, so a
-   * lost response cannot spend credits twice. A call can take several seconds; raise
-   * `timeoutMs` on the client if you use the slower models.
+   * lost response cannot spend credits twice (a dropped connection is refunded within the hour).
+   * A call takes ~3–15 s (`gpt-image-2` ~90 s); each attempt waits at least 180 s, or the
+   * client's `timeoutMs` if larger.
    */
   async generate(input: GenerateInput): Promise<GeneratedImage> {
     const res = await request<{ data: GeneratedImage }>(this.cfg, {
@@ -315,6 +329,8 @@ class ImagesResource {
         expires_in: input.expiresIn,
       },
       signal: input.signal,
+      // gpt-image-2 takes ~90 s; never cut a (non-retried, credit-spending) generate short.
+      timeoutMs: Math.max(this.cfg.timeoutMs, GENERATE_TIMEOUT_MS),
     });
     return res.data;
   }
