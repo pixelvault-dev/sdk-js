@@ -238,6 +238,31 @@ describe("images.generate", () => {
     });
   });
 
+  it("outlives the client's default timeout (gpt-image-2 takes ~90 s)", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      const f = vi.fn(
+        (_url: URL, init: RequestInit) =>
+          new Promise<Response>((resolve, reject) => {
+            signal = init.signal ?? undefined;
+            signal?.addEventListener("abort", () => reject(signal!.reason));
+            setTimeout(() => resolve(json({ data: GENERATED }, 201)), 90_000);
+          }),
+      );
+      const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+      const p = client(f as unknown as typeof fetch).images.generate({ prompt: "x", model: "gpt-image-2" });
+      await vi.advanceTimersByTimeAsync(90_000);
+      const img = await p;
+      expect(img.generation).toBeDefined();
+      expect(timeoutSpy).toHaveBeenCalledWith(180_000);
+      expect(f).toHaveBeenCalledTimes(1);
+      timeoutSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends only the prompt when no options are set", async () => {
     const f = vi.fn(async () => json({ data: GENERATED }, 201));
     await client(f as unknown as typeof fetch).images.generate({ prompt: "a lake" });

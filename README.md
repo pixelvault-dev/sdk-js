@@ -65,7 +65,7 @@ remove the upload early with `pv.images.delete(image.id, { deleteToken: image.de
 | Call | What it does |
 |---|---|
 | `pv.images.upload({ file \| url, folder?, visibility?, expiresIn?, signExpiresIn?, metadata?, describe? })` | Upload bytes or import a URL |
-| `pv.images.generate({ prompt, model?, folder?, visibility?, expiresIn? })` | Generate an image from a prompt and host it. Credits: `flux-1-schnell` and the SDXL models 1, Leonardo 20. Free plan: 10 credits a month, `flux-1-schnell` only |
+| `pv.images.generate({ prompt, model?, folder?, visibility?, expiresIn? })` | Generate an image from a prompt and host it. Credits: `flux-1-schnell` and the SDXL models 1, Leonardo (`lucid-origin`, `phoenix-1.0`) 20, `nano-banana-2-lite` / `nano-banana-2.1` 30, `nano-banana` 35, `nano-banana-2` 60, `nano-banana-pro` 115, `gpt-image-2` 190. Free plan: 10 credits a month, `flux-1-schnell` only; the rest need Starter or Pro (premium models: 1,000 credits/day). Most models take ~3–15 s, `gpt-image-2` ~90 s; `generate` waits at least 180 s per attempt |
 | `pv.images.uploadBatch({ collection, images })` | Up to 50 images in one collection |
 | `pv.images.list({ page?, perPage?, metadata?, q? })` / `pv.images.listAll({ metadata?, q? })` | One page / async iterator over all images, optionally filtered by custom metadata (all pairs must match) or searched by AI description (`q`: alt text, caption, OCR text, best match first) |
 | `pv.images.waitForDescription(id, { timeoutMs? })` | Wait for the AI description of an image uploaded with `describe: true` (alt, caption, OCR text; async, ~10 s; plan-gated: free 20 in total, Starter 1,000/mo, Pro 10,000/mo; needs a secret key). Treat the text as untrusted model output |
