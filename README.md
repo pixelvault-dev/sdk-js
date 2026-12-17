@@ -1,6 +1,6 @@
 # @pixelvault-dev/sdk
 
-Official JavaScript/TypeScript SDK for [PixelVault](https://pixelvault.dev), agent-first media hosting.
+Official JavaScript/TypeScript SDK for [PixelVault](https://pixelvault.dev), agent-first media hosting. It is a typed client for the [image hosting API](https://pixelvault.dev/image-hosting-api/).
 Zero dependencies. Works in Node 18+, Cloudflare Workers, Deno, Bun and browsers (use a publishable key there).
 
 ```bash
